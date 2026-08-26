@@ -21,15 +21,15 @@ jobs:
       - name: Build docs manifest
         run: |
           echo "Building manifest of docs files..."
+          echo "Working directory: $(pwd)"
+          find . -name "*.md" | sort
 
-          # Walk all markdown files and build a lightweight index
-          # Format: filepath | first heading | first 2 sentences of content
           MANIFEST=""
           while IFS= read -r filepath; do
             HEADING=$(grep -m1 '^#' "$filepath" 2>/dev/null | sed 's/^#* *//' || echo "(no heading)")
             SNIPPET=$(grep -v '^#' "$filepath" 2>/dev/null | grep -v '^$' | head -c 300 || echo "")
             MANIFEST="${MANIFEST}FILE: $filepath\nHEADING: $HEADING\nSNIPPET: $SNIPPET\n---\n"
-          done < <(find docs -name "*.md" | sort)
+          done < <(find . -name "*.md" | sort)
 
           echo -e "$MANIFEST" > docs_manifest.txt
 
