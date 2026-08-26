@@ -4,14 +4,250 @@ on:
   repository_dispatch:
     types: [app-pr-analyzed]
 
+permissions:
+  contents: write
+  pull-requests: write
+
 jobs:
   handle:
     runs-on: ubuntu-latest
+    # Only proceed if fake-app decided docs are needed
+    if: ${{ github.event.client_payload.decision == 'YES' }}
+
     steps:
-      - name: Print received payload
+      - name: Checkout docs repo
+        uses: actions/checkout@v4
+
+      - name: Build docs manifest
         run: |
-          echo "Decision:    ${{ github.event.client_payload.decision }}"
-          echo "PR Number:   ${{ github.event.client_payload.pr_number }}"
-          echo "PR Title:    ${{ github.event.client_payload.pr_title }}"
-          echo "PR URL:      ${{ github.event.client_payload.pr_url }}"
-          echo "Explanation: ${{ github.event.client_payload.explanation }}"
+          echo "Building manifest of docs files..."
+
+          # Walk all markdown files and build a lightweight index
+          # Format: filepath | first heading | first 2 sentences of content
+          MANIFEST=""
+          while IFS= read -r filepath; do
+            HEADING=$(grep -m1 '^#' "$filepath" 2>/dev/null | sed 's/^#* *//' || echo "(no heading)")
+            SNIPPET=$(grep -v '^#' "$filepath" 2>/dev/null | grep -v '^$' | head -c 300 || echo "")
+            MANIFEST="${MANIFEST}FILE: $filepath\nHEADING: $HEADING\nSNIPPET: $SNIPPET\n---\n"
+          done < <(find docs -name "*.md" | sort)
+
+          echo -e "$MANIFEST" > docs_manifest.txt
+
+          echo "===== DOCS MANIFEST ====="
+          cat docs_manifest.txt
+
+      - name: Call OpenAI — identify and draft changes
+        id: openai
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: gpt-5.5
+        run: |
+          SYSTEM_PROMPT=$(cat <<'EOF'
+          You are a technical writer maintaining documentation for a user-facing GUI application.
+
+          You will receive:
+          1. Information about a merged pull request (title, explanation of what changed)
+          2. A manifest of existing documentation files (path, heading, content snippet)
+
+          Your job:
+          - Identify which documentation file(s) need to be updated based on the PR changes
+          - Draft the specific text changes needed
+
+          Respond in exactly this JSON format and nothing else — no markdown fences, no preamble:
+          {
+            "files": [
+              {
+                "path": "docs/relative/path/to/file.md",
+                "reason": "one sentence explaining why this file needs updating",
+                "changes": [
+                  {
+                    "action": "replace",
+                    "old_text": "exact existing text to find and replace",
+                    "new_text": "replacement text"
+                  },
+                  {
+                    "action": "append_section",
+                    "section_heading": "## Heading to append after (or null for end of file)",
+                    "new_text": "text to insert"
+                  }
+                ]
+              }
+            ],
+            "confidence": "high|medium|low",
+            "notes": "anything the human reviewer should know"
+          }
+
+          Rules:
+          - old_text for "replace" actions must be an exact substring of the file as written. Do not paraphrase.
+          - If you are not confident about exact existing text, use "append_section" instead.
+          - If no documentation update can be determined with reasonable confidence, return an empty files array and explain in notes.
+          - Limit changes to what is clearly warranted by the PR. Do not rewrite docs speculatively.
+          EOF
+          )
+
+          PR_TITLE="${{ github.event.client_payload.pr_title }}"
+          PR_URL="${{ github.event.client_payload.pr_url }}"
+          PR_NUMBER="${{ github.event.client_payload.pr_number }}"
+          EXPLANATION="${{ github.event.client_payload.explanation }}"
+          MANIFEST=$(cat docs_manifest.txt)
+
+          USER_CONTENT="PR #${PR_NUMBER}: ${PR_TITLE}
+          URL: ${PR_URL}
+
+          Analysis of what changed:
+          ${EXPLANATION}
+
+          ===== DOCS MANIFEST =====
+          ${MANIFEST}"
+
+          REQUEST_JSON=$(jq -n \
+            --arg model "$OPENAI_MODEL" \
+            --arg system "$SYSTEM_PROMPT" \
+            --arg user "$USER_CONTENT" \
+            '{
+              model: $model,
+              reasoning: { effort: "low" },
+              input: [
+                { role: "system", content: [{ type: "input_text", text: $system }] },
+                { role: "user",   content: [{ type: "input_text", text: $user }] }
+              ],
+              max_output_tokens: 2000
+            }')
+
+          RESPONSE=$(curl https://api.openai.com/v1/responses \
+            -sS \
+            -H "Authorization: Bearer $OPENAI_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "$REQUEST_JSON")
+
+          echo "===== RAW RESPONSE ====="
+          echo "$RESPONSE" | jq .
+
+          CONTENT=$(echo "$RESPONSE" | jq -r '[.output[]?.content[]? | select(.type == "output_text") | .text] | join("\n")')
+
+          echo "===== LLM OUTPUT ====="
+          echo "$CONTENT"
+
+          # Validate it's parseable JSON
+          if ! echo "$CONTENT" | jq . > /dev/null 2>&1; then
+            echo "ERROR: LLM did not return valid JSON"
+            exit 1
+          fi
+
+          echo "llm_output<<__EOF__" >> "$GITHUB_OUTPUT"
+          echo "$CONTENT" >> "$GITHUB_OUTPUT"
+          echo "__EOF__" >> "$GITHUB_OUTPUT"
+
+      - name: Apply doc changes
+        id: apply
+        run: |
+          LLM_OUTPUT='${{ steps.openai.outputs.llm_output }}'
+          CONFIDENCE=$(echo "$LLM_OUTPUT" | jq -r '.confidence')
+          FILES_COUNT=$(echo "$LLM_OUTPUT" | jq '.files | length')
+
+          echo "Confidence: $CONFIDENCE"
+          echo "Files to update: $FILES_COUNT"
+
+          if [ "$FILES_COUNT" -eq 0 ]; then
+            echo "No file changes proposed. Exiting."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Apply each change to each file
+          echo "$LLM_OUTPUT" | jq -c '.files[]' | while read -r file_obj; do
+            FILEPATH=$(echo "$file_obj" | jq -r '.path')
+
+            if [ ! -f "$FILEPATH" ]; then
+              echo "WARNING: $FILEPATH does not exist, skipping"
+              continue
+            fi
+
+            echo "Updating $FILEPATH ..."
+
+            echo "$file_obj" | jq -c '.changes[]' | while read -r change; do
+              ACTION=$(echo "$change" | jq -r '.action')
+
+              if [ "$ACTION" = "replace" ]; then
+                OLD_TEXT=$(echo "$change" | jq -r '.old_text')
+                NEW_TEXT=$(echo "$change" | jq -r '.new_text')
+                # Use Python for reliable multiline string replacement
+                python3 - "$FILEPATH" "$OLD_TEXT" "$NEW_TEXT" <<'PYEOF'
+          import sys
+          path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+          content = open(path).read()
+          if old not in content:
+              print(f"WARNING: old_text not found in {path}, skipping replace")
+          else:
+              open(path, 'w').write(content.replace(old, new, 1))
+              print(f"Replaced text in {path}")
+          PYEOF
+
+              elif [ "$ACTION" = "append_section" ]; then
+                HEADING=$(echo "$change" | jq -r '.section_heading')
+                NEW_TEXT=$(echo "$change" | jq -r '.new_text')
+                python3 - "$FILEPATH" "$HEADING" "$NEW_TEXT" <<'PYEOF'
+          import sys
+          path, heading, new_text = sys.argv[1], sys.argv[2], sys.argv[3]
+          content = open(path).read()
+          if heading and heading != "null" and heading in content:
+              idx = content.index(heading) + len(heading)
+              content = content[:idx] + "\n\n" + new_text + content[idx:]
+          else:
+              content = content.rstrip() + "\n\n" + new_text + "\n"
+          open(path, 'w').write(content)
+          print(f"Appended to {path}")
+          PYEOF
+              fi
+            done
+          done
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "confidence=$CONFIDENCE" >> "$GITHUB_OUTPUT"
+
+      - name: Create PR with doc changes
+        if: steps.apply.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number }}
+          PR_TITLE: ${{ github.event.client_payload.pr_title }}
+          PR_URL: ${{ github.event.client_payload.pr_url }}
+          EXPLANATION: ${{ github.event.client_payload.explanation }}
+        run: |
+          CONFIDENCE="${{ steps.apply.outputs.confidence }}"
+          BRANCH="doc-update/pr-${PR_NUMBER}-$(date +%s)"
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add docs/
+          git diff --cached --stat
+
+          git commit -m "docs: auto-update for fake-app PR #${PR_NUMBER}
+
+          Source PR: ${PR_URL}
+          Confidence: ${CONFIDENCE}
+
+          ${EXPLANATION}"
+
+          git push origin "$BRANCH"
+
+          NOTES=$(echo '${{ steps.openai.outputs.llm_output }}' | jq -r '.notes // ""')
+
+          gh pr create \
+            --title "docs: update for \"${PR_TITLE}\" (PR #${PR_NUMBER})" \
+            --body "## Automated doc update
+
+          **Source PR:** ${PR_URL}
+          **LLM Confidence:** ${CONFIDENCE}
+
+          ### What changed
+          ${EXPLANATION}
+
+          ### Reviewer notes
+          ${NOTES}
+
+          ---
+          _Generated automatically. Review and edit before merging._" \
+            --base main \
+            --head "$BRANCH"
