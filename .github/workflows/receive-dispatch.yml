@@ -11,7 +11,6 @@ permissions:
 jobs:
   handle:
     runs-on: ubuntu-latest
-    # Only proceed if fake-app decided docs are needed
     if: ${{ github.event.client_payload.decision == 'YES' }}
 
     steps:
@@ -41,6 +40,10 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: gpt-5.5
+          PR_TITLE: ${{ github.event.client_payload.pr_title }}
+          PR_URL: ${{ github.event.client_payload.pr_url }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number }}
+          EXPLANATION: ${{ github.event.client_payload.explanation }}
         run: |
           SYSTEM_PROMPT=$(cat <<'EOF'
           You are a technical writer maintaining documentation for a user-facing GUI application.
@@ -85,10 +88,6 @@ jobs:
           EOF
           )
 
-          PR_TITLE="${{ github.event.client_payload.pr_title }}"
-          PR_URL="${{ github.event.client_payload.pr_url }}"
-          PR_NUMBER="${{ github.event.client_payload.pr_number }}"
-          EXPLANATION="${{ github.event.client_payload.explanation }}"
           MANIFEST=$(cat docs_manifest.txt)
 
           USER_CONTENT="PR #${PR_NUMBER}: ${PR_TITLE}
@@ -128,7 +127,6 @@ jobs:
           echo "===== LLM OUTPUT ====="
           echo "$CONTENT"
 
-          # Validate it's parseable JSON
           if ! echo "$CONTENT" | jq . > /dev/null 2>&1; then
             echo "ERROR: LLM did not return valid JSON"
             exit 1
@@ -154,7 +152,6 @@ jobs:
             exit 0
           fi
 
-          # Apply each change to each file
           echo "$LLM_OUTPUT" | jq -c '.files[]' | while read -r file_obj; do
             FILEPATH=$(echo "$file_obj" | jq -r '.path')
 
@@ -171,7 +168,6 @@ jobs:
               if [ "$ACTION" = "replace" ]; then
                 OLD_TEXT=$(echo "$change" | jq -r '.old_text')
                 NEW_TEXT=$(echo "$change" | jq -r '.new_text')
-                # Use Python for reliable multiline string replacement
                 python3 - "$FILEPATH" "$OLD_TEXT" "$NEW_TEXT" <<'PYEOF'
           import sys
           path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -220,15 +216,24 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git checkout -b "$BRANCH"
-          git add docs/
+
+          # Remove temp working files before commit
+          rm -f docs_manifest.txt
+
+          git add -A
+
+          # Exit cleanly if nothing changed
+          if git diff --cached --quiet; then
+            echo "No changes to commit — LLM proposals did not match file content"
+            exit 0
+          fi
+
           git diff --cached --stat
 
           git commit -m "docs: auto-update for fake-app PR #${PR_NUMBER}
 
           Source PR: ${PR_URL}
-          Confidence: ${CONFIDENCE}
-
-          ${EXPLANATION}"
+          Confidence: ${CONFIDENCE}"
 
           git push origin "$BRANCH"
 
